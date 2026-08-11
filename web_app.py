@@ -1,6 +1,8 @@
 import json
 import os
 import re
+import shutil
+import tempfile
 import time
 import uuid
 from collections import Counter
@@ -70,6 +72,11 @@ SUPABASE_SERVICE_ROLE_KEY = os.environ.get('SUPABASE_SERVICE_ROLE_KEY', '')
 GAMEPLAY_VIDEOS_BUCKET = 'gameplay-videos'
 EXPLANATION_AUDIO_BUCKET = 'explanation-audio'
 
+# Chunked / resumable gameplay uploads (temp files on disk until complete).
+CHUNK_UPLOAD_ROOT = Path(tempfile.gettempdir()) / 'vod_chunk_uploads'
+CHUNK_SIZE_DEFAULT = 2 * 1024 * 1024  # 2 MiB
+CHUNK_UPLOAD_TTL_SEC = 6 * 60 * 60
+
 _supabase_client: Optional[Client] = None
 
 VIDEO_CONTENT_TYPES = {
@@ -125,6 +132,22 @@ def upload_to_storage(
 ) -> str:
     """Upload a Werkzeug file to Supabase Storage and return its public URL."""
     file_bytes = file.read()
+    return upload_bytes_to_storage(
+        bucket=bucket,
+        object_path=object_path,
+        file_bytes=file_bytes,
+        content_type=content_type,
+    )
+
+
+def upload_bytes_to_storage(
+    *,
+    bucket: str,
+    object_path: str,
+    file_bytes: bytes,
+    content_type: str,
+) -> str:
+    """Upload raw bytes to Supabase Storage and return its public URL."""
     if not file_bytes:
         raise ValueError('Uploaded file is empty')
 
@@ -148,6 +171,27 @@ def upload_to_storage(
     if not url:
         raise RuntimeError('Supabase Storage did not return a public URL')
     return url
+
+
+def chunk_upload_dir(session_id: str, upload_id: str) -> Path:
+    return CHUNK_UPLOAD_ROOT / session_id / upload_id
+
+
+def read_chunk_meta(upload_dir: Path) -> Dict[str, Any]:
+    meta_path = upload_dir / 'meta.json'
+    if not meta_path.is_file():
+        abort(404, description='Upload session not found')
+    return json.loads(meta_path.read_text(encoding='utf-8'))
+
+
+def write_chunk_meta(upload_dir: Path, meta: Dict[str, Any]) -> None:
+    (upload_dir / 'meta.json').write_text(json.dumps(meta), encoding='utf-8')
+
+
+def cleanup_chunk_upload(session_id: str, upload_id: str) -> None:
+    path = chunk_upload_dir(session_id, upload_id)
+    if path.exists():
+        shutil.rmtree(path, ignore_errors=True)
 
 
 def daily_headers() -> dict:
@@ -322,6 +366,171 @@ def upload_video(session_id: str):
         'url': public_url,
         'video_url': public_url,
     }), 201
+
+
+@app.post('/api/sessions/<session_id>/upload/init')
+def init_chunked_upload(session_id: str):
+    """Start a resumable gameplay upload; returns upload_id + chunk_size."""
+    validate_session_id(session_id)
+    body = request.get_json(silent=True) or {}
+    filename = secure_filename(str(body.get('filename') or 'video.mp4'))
+    if not filename:
+        return jsonify({'error': 'filename is required'}), 400
+    try:
+        size = int(body.get('size') or 0)
+    except (TypeError, ValueError):
+        return jsonify({'error': 'Invalid size'}), 400
+    if size <= 0:
+        return jsonify({'error': 'size must be > 0'}), 400
+
+    content_type = str(body.get('content_type') or '').strip() or guess_content_type(
+        filename, 'application/octet-stream', VIDEO_CONTENT_TYPES
+    )
+    chunk_size = int(body.get('chunk_size') or CHUNK_SIZE_DEFAULT)
+    chunk_size = max(256 * 1024, min(chunk_size, 8 * 1024 * 1024))
+    total_chunks = (size + chunk_size - 1) // chunk_size
+
+    upload_id = uuid.uuid4().hex
+    upload_dir = chunk_upload_dir(session_id, upload_id)
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    write_chunk_meta(
+        upload_dir,
+        {
+            'upload_id': upload_id,
+            'session_id': session_id,
+            'filename': filename,
+            'size': size,
+            'content_type': content_type,
+            'chunk_size': chunk_size,
+            'total_chunks': total_chunks,
+            'received': [],
+            'created_at': time.time(),
+        },
+    )
+
+    return jsonify({
+        'upload_id': upload_id,
+        'chunk_size': chunk_size,
+        'total_chunks': total_chunks,
+    }), 201
+
+
+@app.put('/api/sessions/<session_id>/upload/chunk')
+def upload_chunk(session_id: str):
+    """Store one chunk. Safe to retry the same chunk_index after Stop."""
+    validate_session_id(session_id)
+    upload_id = (request.args.get('upload_id') or request.headers.get('X-Upload-Id') or '').strip()
+    if not upload_id or not re.fullmatch(r'[0-9a-f]{32}', upload_id):
+        return jsonify({'error': 'upload_id is required'}), 400
+    try:
+        chunk_index = int(request.args.get('chunk_index', request.headers.get('X-Chunk-Index', '-1')))
+    except (TypeError, ValueError):
+        return jsonify({'error': 'Invalid chunk_index'}), 400
+
+    upload_dir = chunk_upload_dir(session_id, upload_id)
+    meta = read_chunk_meta(upload_dir)
+    if time.time() - float(meta.get('created_at') or 0) > CHUNK_UPLOAD_TTL_SEC:
+        cleanup_chunk_upload(session_id, upload_id)
+        return jsonify({'error': 'Upload session expired'}), 410
+
+    total_chunks = int(meta['total_chunks'])
+    if chunk_index < 0 or chunk_index >= total_chunks:
+        return jsonify({'error': 'chunk_index out of range'}), 400
+
+    raw = request.get_data(cache=False, as_text=False)
+    if not raw:
+        return jsonify({'error': 'Empty chunk body'}), 400
+
+    part_path = upload_dir / f'{chunk_index:06d}.part'
+    part_path.write_bytes(raw)
+
+    received = set(meta.get('received') or [])
+    received.add(chunk_index)
+    meta['received'] = sorted(received)
+    write_chunk_meta(upload_dir, meta)
+
+    return jsonify({
+        'ok': True,
+        'chunk_index': chunk_index,
+        'received_count': len(meta['received']),
+        'total_chunks': total_chunks,
+    }), 200
+
+
+@app.post('/api/sessions/<session_id>/upload/complete')
+def complete_chunked_upload(session_id: str):
+    """Assemble received chunks and publish to Supabase Storage."""
+    validate_session_id(session_id)
+    body = request.get_json(silent=True) or {}
+    upload_id = str(body.get('upload_id') or '').strip()
+    if not upload_id or not re.fullmatch(r'[0-9a-f]{32}', upload_id):
+        return jsonify({'error': 'upload_id is required'}), 400
+
+    upload_dir = chunk_upload_dir(session_id, upload_id)
+    meta = read_chunk_meta(upload_dir)
+    total_chunks = int(meta['total_chunks'])
+    received = set(meta.get('received') or [])
+    missing = [i for i in range(total_chunks) if i not in received]
+    if missing:
+        return jsonify({
+            'error': 'Missing chunks',
+            'missing': missing[:50],
+            'missing_count': len(missing),
+        }), 400
+
+    expected_size = int(meta['size'])
+    parts: List[bytes] = []
+    total = 0
+    for i in range(total_chunks):
+        part = (upload_dir / f'{i:06d}.part').read_bytes()
+        parts.append(part)
+        total += len(part)
+    if total != expected_size:
+        return jsonify({
+            'error': f'Assembled size mismatch (got {total}, expected {expected_size})',
+        }), 400
+
+    file_bytes = b''.join(parts)
+    original_name = secure_filename(str(meta.get('filename') or 'video.mp4'))
+    extension = Path(original_name).suffix.lower()
+    safe_filename = f'{uuid.uuid4().hex}{extension}'
+    object_path = f'{session_id}/{safe_filename}'
+    content_type = str(meta.get('content_type') or '').strip() or guess_content_type(
+        safe_filename, 'application/octet-stream', VIDEO_CONTENT_TYPES
+    )
+
+    try:
+        public_url = upload_bytes_to_storage(
+            bucket=GAMEPLAY_VIDEOS_BUCKET,
+            object_path=object_path,
+            file_bytes=file_bytes,
+            content_type=content_type,
+        )
+    except RuntimeError as exc:
+        app.logger.exception('Supabase config/upload error for chunked session=%s', session_id)
+        return jsonify({'error': str(exc)}), 503
+    except Exception as exc:  # noqa: BLE001
+        app.logger.exception('Chunked gameplay upload failed for session=%s', session_id)
+        return jsonify({'error': f'Upload failed: {exc}'}), 502
+
+    cleanup_chunk_upload(session_id, upload_id)
+
+    return jsonify({
+        'message': 'File uploaded successfully',
+        'filename': safe_filename,
+        'url': public_url,
+        'video_url': public_url,
+    }), 201
+
+
+@app.delete('/api/sessions/<session_id>/upload/<upload_id>')
+def abort_chunked_upload(session_id: str, upload_id: str):
+    """Discard an unfinished resumable upload."""
+    validate_session_id(session_id)
+    if not re.fullmatch(r'[0-9a-f]{32}', upload_id):
+        return jsonify({'error': 'Invalid upload_id'}), 400
+    cleanup_chunk_upload(session_id, upload_id)
+    return jsonify({'ok': True}), 200
 
 
 @app.post('/api/sessions/<session_id>/explanations/audio')
@@ -1023,6 +1232,8 @@ def build_coach_improvement(client: Client, coach_id: str) -> Dict[str, Any]:
     students_with_baseline = len(baseline_rows)
     ranked_up = 0
     improved: List[Dict[str, Any]] = []
+    # Full named roster for the coach workspace (every baseline row).
+    roster: List[Dict[str, Any]] = []
 
     for row in baseline_rows:
         player_id = str(row.get('player_id') or '')
@@ -1030,6 +1241,24 @@ def build_coach_improvement(client: Client, coach_id: str) -> Dict[str, Any]:
             continue
 
         baseline_tier = _coerce_int(row.get('rank_tier'))
+        display_name = name_by_id.get(player_id, 'Student')
+        entry: Dict[str, Any] = {
+            'playerId': player_id,
+            'displayName': display_name,
+            'baselineRankTier': baseline_tier,
+            'currentRankTier': None,
+            'rankDelta': None,
+            'baselineRankLabel': _tier_label(baseline_tier) if baseline_tier is not None else None,
+            'currentRankLabel': None,
+            'baselineKd': _coerce_numeric(row.get('kd')),
+            'currentKd': None,
+            'baselineWinRate': _coerce_numeric(row.get('win_rate')),
+            'currentWinRate': None,
+            'baselineRr': _coerce_int(row.get('rr')),
+            'currentRr': None,
+            'statsAvailable': False,
+        }
+
         try:
             payload = build_valorant_stats_payload(client, player_id)
         except Exception:  # noqa: BLE001
@@ -1038,42 +1267,46 @@ def build_coach_improvement(client: Client, coach_id: str) -> Dict[str, Any]:
                 coach_id,
                 player_id,
             )
+            roster.append(entry)
             continue
 
         if not payload.get('linked') or not payload.get('available'):
+            roster.append(entry)
             continue
 
         rank = payload.get('rank') or {}
         perf = payload.get('performance') or {}
         current_tier = _coerce_int(rank.get('tier_id'))
-        if baseline_tier is None or current_tier is None:
-            continue
+        entry['statsAvailable'] = True
+        entry['currentRankTier'] = current_tier
+        entry['currentRankLabel'] = _tier_label(
+            current_tier, rank.get('tier') if isinstance(rank.get('tier'), str) else None
+        )
+        entry['currentKd'] = _coerce_numeric(perf.get('kd'))
+        entry['currentWinRate'] = _coerce_numeric(perf.get('win_rate'))
+        entry['currentRr'] = _coerce_int(rank.get('rr'))
 
-        if current_tier > baseline_tier:
-            ranked_up += 1
+        if baseline_tier is not None and current_tier is not None:
             delta = current_tier - baseline_tier
-            improved.append({
-                'playerId': player_id,
-                'displayName': name_by_id.get(player_id, 'Student'),
-                'baselineRankTier': baseline_tier,
-                'currentRankTier': current_tier,
-                'rankDelta': delta,
-                'baselineRankLabel': _tier_label(baseline_tier),
-                'currentRankLabel': _tier_label(
-                    current_tier, rank.get('tier') if isinstance(rank.get('tier'), str) else None
-                ),
-                'baselineKd': _coerce_numeric(row.get('kd')),
-                'currentKd': _coerce_numeric(perf.get('kd')),
-                'baselineWinRate': _coerce_numeric(row.get('win_rate')),
-                'currentWinRate': _coerce_numeric(perf.get('win_rate')),
-                'baselineRr': _coerce_int(row.get('rr')),
-                'currentRr': _coerce_int(rank.get('rr')),
-            })
+            entry['rankDelta'] = delta
+            if delta > 0:
+                ranked_up += 1
+                improved.append({**entry})
+
+        roster.append(entry)
 
     improved.sort(
         key=lambda item: (
             -int(item.get('rankDelta') or 0),
             -int(item.get('currentRankTier') or 0),
+        )
+    )
+    roster.sort(
+        key=lambda item: (
+            0 if item.get('rankDelta') is not None else 1,
+            -int(item.get('rankDelta') or 0),
+            -int(item.get('currentRankTier') or 0),
+            str(item.get('displayName') or ''),
         )
     )
 
@@ -1087,6 +1320,7 @@ def build_coach_improvement(client: Client, coach_id: str) -> Dict[str, Any]:
             else 'No baseline stats captured yet'
         ),
         'improved': improved,
+        'roster': roster,
     }
 
 
@@ -1376,6 +1610,37 @@ def get_public_profile(player_id: str):
     except Exception:  # noqa: BLE001 — card still works without Valorant
         app.logger.exception('Public profile Valorant failed for player=%s', player_id)
 
+    teams: List[Dict[str, str]] = []
+    try:
+        team_member_rows = (
+            client.table('team_members')
+            .select(
+                'team_id, team:teams!team_id(id, team_name, coach_id, coach:profiles!coach_id(display_name))'
+            )
+            .eq('player_id', player_id)
+            .eq('status', 'accepted')
+            .execute()
+        ).data or []
+        for row in team_member_rows:
+            team = row.get('team')
+            if isinstance(team, list):
+                team = team[0] if team else None
+            if not isinstance(team, dict):
+                continue
+            coach = team.get('coach')
+            if isinstance(coach, list):
+                coach = coach[0] if coach else None
+            coach_name = ''
+            if isinstance(coach, dict):
+                coach_name = (coach.get('display_name') or '').strip()
+            teams.append({
+                'teamId': team.get('id') or row.get('team_id'),
+                'teamName': (team.get('team_name') or '').strip() or 'Team',
+                'coachDisplayName': coach_name or 'Coach',
+            })
+    except Exception:  # noqa: BLE001 — card still works without teams
+        app.logger.exception('Public profile teams failed for player=%s', player_id)
+
     return jsonify({
         'playerId': player_id,
         'displayName': display_name,
@@ -1386,6 +1651,7 @@ def get_public_profile(player_id: str):
         'topSkills': top_skills,
         'featuredTestimonials': featured,
         'valorant': valorant,
+        'teams': teams,
     })
 
 
