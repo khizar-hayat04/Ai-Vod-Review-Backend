@@ -1,7 +1,6 @@
 import json
 import os
 import re
-import shutil
 import tempfile
 import time
 import uuid
@@ -72,8 +71,10 @@ SUPABASE_SERVICE_ROLE_KEY = os.environ.get('SUPABASE_SERVICE_ROLE_KEY', '')
 GAMEPLAY_VIDEOS_BUCKET = 'gameplay-videos'
 EXPLANATION_AUDIO_BUCKET = 'explanation-audio'
 
-# Chunked / resumable gameplay uploads (temp files on disk until complete).
-CHUNK_UPLOAD_ROOT = Path(tempfile.gettempdir()) / 'vod_chunk_uploads'
+# Chunked / resumable gameplay uploads.
+# Parts + meta live in Supabase Storage (same gameplay bucket under a prefix)
+# so Vercel serverless instances can complete uploads across requests.
+CHUNK_UPLOAD_PREFIX = '_chunk_uploads'
 CHUNK_SIZE_DEFAULT = 2 * 1024 * 1024  # 2 MiB
 CHUNK_UPLOAD_TTL_SEC = 6 * 60 * 60
 
@@ -146,6 +147,7 @@ def upload_bytes_to_storage(
     object_path: str,
     file_bytes: bytes,
     content_type: str,
+    upsert: bool = False,
 ) -> str:
     """Upload raw bytes to Supabase Storage and return its public URL."""
     if not file_bytes:
@@ -157,7 +159,7 @@ def upload_bytes_to_storage(
         file=file_bytes,
         file_options={
             'content-type': content_type,
-            'upsert': 'false',
+            'upsert': 'true' if upsert else 'false',
         },
     )
 
@@ -173,25 +175,75 @@ def upload_bytes_to_storage(
     return url
 
 
-def chunk_upload_dir(session_id: str, upload_id: str) -> Path:
-    return CHUNK_UPLOAD_ROOT / session_id / upload_id
+def chunk_meta_object_path(session_id: str, upload_id: str) -> str:
+    return f'{CHUNK_UPLOAD_PREFIX}/{session_id}/{upload_id}/meta.json'
 
 
-def read_chunk_meta(upload_dir: Path) -> Dict[str, Any]:
-    meta_path = upload_dir / 'meta.json'
-    if not meta_path.is_file():
+def chunk_part_object_path(session_id: str, upload_id: str, chunk_index: int) -> str:
+    return f'{CHUNK_UPLOAD_PREFIX}/{session_id}/{upload_id}/{chunk_index:06d}.part'
+
+
+def read_chunk_meta(session_id: str, upload_id: str) -> Dict[str, Any]:
+    client = get_supabase()
+    path = chunk_meta_object_path(session_id, upload_id)
+    try:
+        raw = client.storage.from_(GAMEPLAY_VIDEOS_BUCKET).download(path)
+    except Exception:  # noqa: BLE001
         abort(404, description='Upload session not found')
-    return json.loads(meta_path.read_text(encoding='utf-8'))
+    if isinstance(raw, memoryview):
+        raw = raw.tobytes()
+    if not isinstance(raw, (bytes, bytearray)):
+        abort(404, description='Upload session not found')
+    try:
+        return json.loads(bytes(raw).decode('utf-8'))
+    except (TypeError, ValueError, json.JSONDecodeError):
+        abort(500, description='Corrupt upload session metadata')
 
 
-def write_chunk_meta(upload_dir: Path, meta: Dict[str, Any]) -> None:
-    (upload_dir / 'meta.json').write_text(json.dumps(meta), encoding='utf-8')
+def write_chunk_meta(session_id: str, upload_id: str, meta: Dict[str, Any]) -> None:
+    payload = json.dumps(meta).encode('utf-8')
+    upload_bytes_to_storage(
+        bucket=GAMEPLAY_VIDEOS_BUCKET,
+        object_path=chunk_meta_object_path(session_id, upload_id),
+        file_bytes=payload,
+        content_type='application/json',
+        upsert=True,
+    )
+
+
+def download_chunk_part(session_id: str, upload_id: str, chunk_index: int) -> bytes:
+    client = get_supabase()
+    path = chunk_part_object_path(session_id, upload_id, chunk_index)
+    raw = client.storage.from_(GAMEPLAY_VIDEOS_BUCKET).download(path)
+    if isinstance(raw, memoryview):
+        raw = raw.tobytes()
+    if not isinstance(raw, (bytes, bytearray)):
+        raise FileNotFoundError(f'Missing chunk {chunk_index}')
+    return bytes(raw)
 
 
 def cleanup_chunk_upload(session_id: str, upload_id: str) -> None:
-    path = chunk_upload_dir(session_id, upload_id)
-    if path.exists():
-        shutil.rmtree(path, ignore_errors=True)
+    """Best-effort delete of meta + part objects for a resumable upload."""
+    try:
+        client = get_supabase()
+        folder = f'{CHUNK_UPLOAD_PREFIX}/{session_id}/{upload_id}'
+        listing = client.storage.from_(GAMEPLAY_VIDEOS_BUCKET).list(folder)
+        names: List[str] = []
+        if isinstance(listing, list):
+            for item in listing:
+                if isinstance(item, dict) and item.get('name'):
+                    names.append(str(item['name']))
+                elif isinstance(item, str):
+                    names.append(item)
+        if not names:
+            # Always try meta in case list is empty / unsupported.
+            names = ['meta.json']
+        paths = [f'{folder}/{name}' for name in names]
+        client.storage.from_(GAMEPLAY_VIDEOS_BUCKET).remove(paths)
+    except Exception:  # noqa: BLE001
+        app.logger.exception(
+            'Failed to cleanup chunk upload session=%s upload=%s', session_id, upload_id
+        )
 
 
 def daily_headers() -> dict:
@@ -391,22 +443,28 @@ def init_chunked_upload(session_id: str):
     total_chunks = (size + chunk_size - 1) // chunk_size
 
     upload_id = uuid.uuid4().hex
-    upload_dir = chunk_upload_dir(session_id, upload_id)
-    upload_dir.mkdir(parents=True, exist_ok=True)
-    write_chunk_meta(
-        upload_dir,
-        {
-            'upload_id': upload_id,
-            'session_id': session_id,
-            'filename': filename,
-            'size': size,
-            'content_type': content_type,
-            'chunk_size': chunk_size,
-            'total_chunks': total_chunks,
-            'received': [],
-            'created_at': time.time(),
-        },
-    )
+    try:
+        write_chunk_meta(
+            session_id,
+            upload_id,
+            {
+                'upload_id': upload_id,
+                'session_id': session_id,
+                'filename': filename,
+                'size': size,
+                'content_type': content_type,
+                'chunk_size': chunk_size,
+                'total_chunks': total_chunks,
+                'received': [],
+                'created_at': time.time(),
+            },
+        )
+    except RuntimeError as exc:
+        app.logger.exception('Supabase config error initiating chunked upload')
+        return jsonify({'error': str(exc)}), 503
+    except Exception as exc:  # noqa: BLE001
+        app.logger.exception('Failed to init chunked upload session=%s', session_id)
+        return jsonify({'error': f'Could not start upload: {exc}'}), 502
 
     return jsonify({
         'upload_id': upload_id,
@@ -417,7 +475,7 @@ def init_chunked_upload(session_id: str):
 
 @app.put('/api/sessions/<session_id>/upload/chunk')
 def upload_chunk(session_id: str):
-    """Store one chunk. Safe to retry the same chunk_index after Stop."""
+    """Store one chunk in Supabase. Safe to retry the same chunk_index after Stop."""
     validate_session_id(session_id)
     upload_id = (request.args.get('upload_id') or request.headers.get('X-Upload-Id') or '').strip()
     if not upload_id or not re.fullmatch(r'[0-9a-f]{32}', upload_id):
@@ -427,8 +485,7 @@ def upload_chunk(session_id: str):
     except (TypeError, ValueError):
         return jsonify({'error': 'Invalid chunk_index'}), 400
 
-    upload_dir = chunk_upload_dir(session_id, upload_id)
-    meta = read_chunk_meta(upload_dir)
+    meta = read_chunk_meta(session_id, upload_id)
     if time.time() - float(meta.get('created_at') or 0) > CHUNK_UPLOAD_TTL_SEC:
         cleanup_chunk_upload(session_id, upload_id)
         return jsonify({'error': 'Upload session expired'}), 410
@@ -441,13 +498,34 @@ def upload_chunk(session_id: str):
     if not raw:
         return jsonify({'error': 'Empty chunk body'}), 400
 
-    part_path = upload_dir / f'{chunk_index:06d}.part'
-    part_path.write_bytes(raw)
+    try:
+        upload_bytes_to_storage(
+            bucket=GAMEPLAY_VIDEOS_BUCKET,
+            object_path=chunk_part_object_path(session_id, upload_id, chunk_index),
+            file_bytes=raw,
+            content_type='application/octet-stream',
+            upsert=True,
+        )
+    except RuntimeError as exc:
+        app.logger.exception('Supabase config error storing chunk')
+        return jsonify({'error': str(exc)}), 503
+    except Exception as exc:  # noqa: BLE001
+        app.logger.exception(
+            'Failed to store chunk session=%s upload=%s index=%s',
+            session_id,
+            upload_id,
+            chunk_index,
+        )
+        return jsonify({'error': f'Chunk upload failed: {exc}'}), 502
 
     received = set(meta.get('received') or [])
     received.add(chunk_index)
     meta['received'] = sorted(received)
-    write_chunk_meta(upload_dir, meta)
+    try:
+        write_chunk_meta(session_id, upload_id, meta)
+    except Exception as exc:  # noqa: BLE001
+        app.logger.exception('Failed to update chunk meta session=%s', session_id)
+        return jsonify({'error': f'Chunk meta update failed: {exc}'}), 502
 
     return jsonify({
         'ok': True,
@@ -459,15 +537,14 @@ def upload_chunk(session_id: str):
 
 @app.post('/api/sessions/<session_id>/upload/complete')
 def complete_chunked_upload(session_id: str):
-    """Assemble received chunks and publish to Supabase Storage."""
+    """Assemble received chunks from Supabase and publish the final video object."""
     validate_session_id(session_id)
     body = request.get_json(silent=True) or {}
     upload_id = str(body.get('upload_id') or '').strip()
     if not upload_id or not re.fullmatch(r'[0-9a-f]{32}', upload_id):
         return jsonify({'error': 'upload_id is required'}), 400
 
-    upload_dir = chunk_upload_dir(session_id, upload_id)
-    meta = read_chunk_meta(upload_dir)
+    meta = read_chunk_meta(session_id, upload_id)
     total_chunks = int(meta['total_chunks'])
     received = set(meta.get('received') or [])
     missing = [i for i in range(total_chunks) if i not in received]
@@ -479,27 +556,31 @@ def complete_chunked_upload(session_id: str):
         }), 400
 
     expected_size = int(meta['size'])
-    parts: List[bytes] = []
-    total = 0
-    for i in range(total_chunks):
-        part = (upload_dir / f'{i:06d}.part').read_bytes()
-        parts.append(part)
-        total += len(part)
-    if total != expected_size:
-        return jsonify({
-            'error': f'Assembled size mismatch (got {total}, expected {expected_size})',
-        }), 400
-
-    file_bytes = b''.join(parts)
-    original_name = secure_filename(str(meta.get('filename') or 'video.mp4'))
-    extension = Path(original_name).suffix.lower()
-    safe_filename = f'{uuid.uuid4().hex}{extension}'
-    object_path = f'{session_id}/{safe_filename}'
-    content_type = str(meta.get('content_type') or '').strip() or guess_content_type(
-        safe_filename, 'application/octet-stream', VIDEO_CONTENT_TYPES
-    )
-
+    tmp_path: Optional[Path] = None
+    public_url = ''
+    safe_filename = ''
     try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix='.partbin') as tmp:
+            tmp_path = Path(tmp.name)
+            total = 0
+            for i in range(total_chunks):
+                part = download_chunk_part(session_id, upload_id, i)
+                tmp.write(part)
+                total += len(part)
+        if total != expected_size:
+            return jsonify({
+                'error': f'Assembled size mismatch (got {total}, expected {expected_size})',
+            }), 400
+
+        original_name = secure_filename(str(meta.get('filename') or 'video.mp4'))
+        extension = Path(original_name).suffix.lower()
+        safe_filename = f'{uuid.uuid4().hex}{extension}'
+        object_path = f'{session_id}/{safe_filename}'
+        content_type = str(meta.get('content_type') or '').strip() or guess_content_type(
+            safe_filename, 'application/octet-stream', VIDEO_CONTENT_TYPES
+        )
+
+        file_bytes = tmp_path.read_bytes()
         public_url = upload_bytes_to_storage(
             bucket=GAMEPLAY_VIDEOS_BUCKET,
             object_path=object_path,
@@ -512,6 +593,12 @@ def complete_chunked_upload(session_id: str):
     except Exception as exc:  # noqa: BLE001
         app.logger.exception('Chunked gameplay upload failed for session=%s', session_id)
         return jsonify({'error': f'Upload failed: {exc}'}), 502
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     cleanup_chunk_upload(session_id, upload_id)
 
