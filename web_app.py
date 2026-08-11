@@ -8,7 +8,7 @@ from collections import Counter
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote
 
 import requests
@@ -105,12 +105,19 @@ def get_supabase() -> Client:
     if _supabase_client is not None:
         return _supabase_client
 
-    if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
+    # Re-read on each cold miss so Vercel dashboard env vars always win over
+    # any empty module-level snapshot from import time.
+    supabase_url = (os.environ.get('SUPABASE_URL') or SUPABASE_URL or '').rstrip('/')
+    service_role = os.environ.get('SUPABASE_SERVICE_ROLE_KEY') or SUPABASE_SERVICE_ROLE_KEY or ''
+
+    if not supabase_url or not service_role:
         raise RuntimeError(
-            'SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be configured on the server'
+            'SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be configured on the server '
+            '(Vercel Project → Settings → Environment Variables). '
+            'Use the service_role key, not the anon key.'
         )
 
-    _supabase_client = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
+    _supabase_client = create_client(supabase_url, service_role)
     return _supabase_client
 
 
@@ -220,6 +227,41 @@ def download_chunk_part(session_id: str, upload_id: str, chunk_index: int) -> by
     if not isinstance(raw, (bytes, bytearray)):
         raise FileNotFoundError(f'Missing chunk {chunk_index}')
     return bytes(raw)
+
+
+def list_received_chunk_indexes(session_id: str, upload_id: str, total_chunks: int) -> List[int]:
+    """Discover which .part objects exist (source of truth; ignore raced meta.received)."""
+    client = get_supabase()
+    folder = f'{CHUNK_UPLOAD_PREFIX}/{session_id}/{upload_id}'
+    found: Set[int] = set()
+    try:
+        listing = client.storage.from_(GAMEPLAY_VIDEOS_BUCKET).list(folder)
+        if isinstance(listing, list):
+            for item in listing:
+                name = ''
+                if isinstance(item, dict):
+                    name = str(item.get('name') or '')
+                elif isinstance(item, str):
+                    name = item
+                if name.endswith('.part'):
+                    stem = name[:-5]
+                    if stem.isdigit():
+                        found.add(int(stem))
+    except Exception:  # noqa: BLE001
+        app.logger.exception(
+            'Failed to list chunk parts session=%s upload=%s', session_id, upload_id
+        )
+
+    # Fallback / fill gaps: probe each expected index (small uploads only have a few parts).
+    for i in range(total_chunks):
+        if i in found:
+            continue
+        try:
+            download_chunk_part(session_id, upload_id, i)
+            found.add(i)
+        except Exception:  # noqa: BLE001
+            pass
+    return sorted(found)
 
 
 def cleanup_chunk_upload(session_id: str, upload_id: str) -> None:
@@ -523,9 +565,14 @@ def upload_chunk(session_id: str):
     meta['received'] = sorted(received)
     try:
         write_chunk_meta(session_id, upload_id, meta)
-    except Exception as exc:  # noqa: BLE001
-        app.logger.exception('Failed to update chunk meta session=%s', session_id)
-        return jsonify({'error': f'Chunk meta update failed: {exc}'}), 502
+    except Exception:  # noqa: BLE001
+        # Part already stored — complete discovers .part objects directly.
+        app.logger.exception(
+            'Chunk meta update failed after part store session=%s upload=%s index=%s',
+            session_id,
+            upload_id,
+            chunk_index,
+        )
 
     return jsonify({
         'ok': True,
@@ -546,13 +593,16 @@ def complete_chunked_upload(session_id: str):
 
     meta = read_chunk_meta(session_id, upload_id)
     total_chunks = int(meta['total_chunks'])
-    received = set(meta.get('received') or [])
-    missing = [i for i in range(total_chunks) if i not in received]
+    # Source of truth = actual .part objects (meta.received can race across Vercel instances).
+    received = list_received_chunk_indexes(session_id, upload_id, total_chunks)
+    missing = [i for i in range(total_chunks) if i not in set(received)]
     if missing:
         return jsonify({
             'error': 'Missing chunks',
             'missing': missing[:50],
             'missing_count': len(missing),
+            'received_count': len(received),
+            'total_chunks': total_chunks,
         }), 400
 
     expected_size = int(meta['size'])
