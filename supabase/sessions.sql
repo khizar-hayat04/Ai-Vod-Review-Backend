@@ -8,6 +8,9 @@ create table if not exists public.sessions (
   coach_id uuid not null references public.profiles (id) on delete cascade,
   player_id uuid null references public.profiles (id) on delete set null,
   video_url text null,
+  youtube_video_id text null,
+  sync_offset_seconds numeric default 0,
+  start_offset_seconds numeric default 0,
   status text not null default 'uploading'
     check (status in (
       'uploading',
@@ -40,6 +43,12 @@ alter table public.sessions alter column player_id drop not null;
 
 -- Video length, captured once when the VOD first loads in Review Mode.
 alter table public.sessions add column if not exists duration_seconds numeric;
+alter table public.sessions add column if not exists narration_video_url text;
+alter table public.sessions add column if not exists narration_duration_seconds numeric;
+alter table public.sessions add column if not exists narration_status text;
+
+-- Live solo-review snapshot (playback, seeks, canvas strokes). Notes/flags stay in session_notes.
+alter table public.sessions add column if not exists review_state jsonb;
 
 -- Soft-hide from workspace lists (player/coach independently).
 alter table public.sessions

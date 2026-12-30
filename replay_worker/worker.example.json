@@ -1,0 +1,11 @@
+{
+  "backend_url": "https://valiant-dividers-release.ngrok-free.dev",
+  "worker_token": "",
+  "league_install": "C:\\Riot Games\\League of Legends",
+  "work_directory": "E:\\VODly_Worker_Data",
+  "load_timeout_seconds": 240,
+  "player_selection_timeout_seconds": 300,
+  "camera_height": 1800,
+  "preview_start_game_seconds": 90,
+  "preview_duration_game_seconds": 12
+}

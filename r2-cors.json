@@ -1,0 +1,26 @@
+[
+  {
+    "AllowedOrigins": [
+      "https://valiant-dividers-release.ngrok-free.dev",
+      "http://localhost:4200"
+    ],
+    "AllowedMethods": [
+      "GET",
+      "HEAD",
+      "PUT"
+    ],
+    "AllowedHeaders": [
+      "content-type",
+      "range",
+      "if-range",
+      "x-amz-*"
+    ],
+    "ExposeHeaders": [
+      "ETag",
+      "Content-Length",
+      "Content-Range",
+      "Accept-Ranges"
+    ],
+    "MaxAgeSeconds": 3600
+  }
+]
