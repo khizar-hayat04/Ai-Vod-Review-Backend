@@ -27,13 +27,14 @@ provider/object metadata without moving existing files.
 
 In the Cloudflare dashboard, open **R2 Object Storage → vodly-videos → Settings
 → CORS Policy**, add the JSON from `r2-cors.json`, then save. The configured
-origins are the current ngrok site and `http://localhost:4200` (the Angular
-serve port in `video-uploader-app/angular.json`). If you explicitly run Angular
+origins are a placeholder for the final Cloudflare Pages `*.pages.dev` origin
+and `http://localhost:4200` (the Angular serve port in
+`video-uploader-app/angular.json`). Replace the Pages placeholder with the
+exact assigned origin before applying the policy. If you explicitly run Angular
 on another port, add that exact origin to `AllowedOrigins`.
 
-If the ngrok hostname changes, replace the old HTTPS origin in `r2-cors.json`
-with the new exact origin, then apply the updated JSON in the bucket CORS
-editor. Do not use `*` for `AllowedOrigins`. If the R2 access key is
+When using a Pages preview URL, add that exact origin only if preview deployments
+need upload access. Do not use `*` for `AllowedOrigins`. If the R2 access key is
 object-scoped and cannot update CORS, apply the JSON through the Cloudflare
 dashboard using an account with bucket-settings access.
 
@@ -48,8 +49,8 @@ sessions use the same authorized session playback path.
 
 After applying the migrations and CORS policy:
 
-1. Start the backend and Angular uploader as usual. Open
-   `https://valiant-dividers-release.ngrok-free.dev` and sign in as a student.
+1. Start the backend and Angular uploader as usual and open the configured
+   local development origin or Pages URL.
 2. Open **Workspace → Gameplays**, choose the local folder, and verify its
    videos are listed and can be previewed without uploading.
 3. Select **Send** for one video, select one or more connected coaches, confirm

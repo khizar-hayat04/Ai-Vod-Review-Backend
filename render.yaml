@@ -1,0 +1,40 @@
+services:
+  - type: web
+    name: vodly-api
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements-render.txt
+    startCommand: gunicorn web_app:app --bind 0.0.0.0:$PORT --worker-class gthread --workers 1 --threads 4 --timeout 120 --access-logfile - --error-logfile -
+    healthCheckPath: /api/health
+    autoDeploy: false
+    envVars:
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: DAILY_API_KEY
+        sync: false
+      - key: REPLAY_WORKER_TOKEN
+        sync: false
+      - key: CRON_SECRET
+        sync: false
+      - key: CORS_ALLOWED_ORIGINS
+        sync: false
+      - key: R2_ENDPOINT
+        sync: false
+      - key: R2_ACCESS_KEY_ID
+        sync: false
+      - key: R2_SECRET_ACCESS_KEY
+        sync: false
+      - key: R2_BUCKET_NAME
+        value: vodly-videos
+      - key: R2_REGION
+        value: auto
+      - key: R2_MAX_UPLOAD_BYTES
+        value: "2147483648"
+      - key: REPLAY_MAX_UPLOAD_BYTES
+        value: "134217728"
+      - key: FLASK_DEBUG
+        value: "0"
+      - key: HENRIK_API_KEY
+        sync: false

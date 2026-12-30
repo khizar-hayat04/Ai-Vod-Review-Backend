@@ -32,13 +32,24 @@ except ImportError:  # pragma: no cover
 BASE_DIR = Path(__file__).resolve().parent
 ENV_PATH = BASE_DIR / '.env'
 if load_dotenv:
-    # override=True so a stale/empty shell value cannot block the backend .env.
-    # Without this, Flask's reloader can keep an earlier empty DAILY_API_KEY
-    # and load_dotenv() silently skips the real value in .env.
-    load_dotenv(ENV_PATH, override=True)
+    load_dotenv(ENV_PATH)
 
 app = Flask(__name__)
-CORS(app, resources={r'/api/*': {'origins': '*'}})
+
+
+def configured_cors_origins() -> List[str]:
+    configured = os.environ.get('CORS_ALLOWED_ORIGINS')
+    if configured is None:
+        return ['http://localhost:4200']
+    return [origin.strip().rstrip('/') for origin in configured.split(',') if origin.strip()]
+
+
+CORS(app, resources={r'/api/*': {'origins': configured_cors_origins()}})
+
+
+@app.get('/api/health')
+def health():
+    return jsonify({'status': 'ok'}), 200
 
 SESSION_ID_PATTERN = re.compile(
     r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$'
@@ -61,13 +72,6 @@ DAILY_API_KEY = os.environ.get('DAILY_API_KEY')
 DAILY_API_BASE = 'https://api.daily.co/v1'
 # Room lifetime for a live review session.
 VOICE_ROOM_TTL_SEC = 6 * 60 * 60
-
-# Temporary startup probe — confirm .env was read without leaking the secret.
-_daily_key = os.environ.get('DAILY_API_KEY') or ''
-print(
-    f'[startup] .env path={ENV_PATH} exists={ENV_PATH.is_file()} | '
-    f'DAILY_API_KEY loaded={bool(_daily_key)} length={len(_daily_key)}'
-)
 
 # Valorant stats come from the HenrikDev API. tracker.gg is not an option here:
 # their public developer API only covers Apex, CS:GO, Division 2 and Splitgate,
@@ -526,6 +530,26 @@ def r2_session_context(session_id: str, *, allow_session_participants: bool = Fa
     return client, user_id, session, None
 
 
+def r2_live_watch_confirmation_pending(session: Dict[str, Any], user_id: str) -> bool:
+    return (
+        session.get('session_type') == 'live_watch'
+        and session.get('status') == 'reviewing'
+        and session.get('coach_id') == user_id
+        and not session.get('video_url')
+    )
+
+
+def valid_r2_video_header(filename: str, header: bytes) -> bool:
+    extension = Path(filename).suffix.lower()
+    if extension in ('.mp4', '.mov'):
+        return len(header) >= 8 and header[4:8] == b'ftyp'
+    if extension in ('.webm', '.mkv'):
+        return header.startswith(b'\x1aE\xdf\xa3')
+    if extension == '.avi':
+        return len(header) >= 12 and header[:4] == b'RIFF' and header[8:12] == b'AVI '
+    return False
+
+
 def r2_owned_upload(client: Client, session_id: str, user_id: str, upload_id: str):
     if not UUID_PATTERN.fullmatch(upload_id):
         return None, (jsonify({'error': 'Invalid upload id.'}), 400)
@@ -894,11 +918,13 @@ def init_r2_session_upload(session_id: str):
     client, user_id, session, problem = r2_session_context(session_id)
     if problem:
         return problem
-    if session.get('status') != 'uploading' or session.get('video_url'):
+    pending_live_watch = r2_live_watch_confirmation_pending(session, user_id)
+    if session.get('video_url') or (session.get('status') != 'uploading' and not pending_live_watch):
         return jsonify({'error': 'This session is not accepting an upload.'}), 409
 
     body = request.get_json(silent=True) or {}
     filename = str(body.get('filename') or '').replace('\\', '/').rsplit('/', 1)[-1].strip()
+    expected_content_type = VIDEO_CONTENT_TYPES.get(Path(filename).suffix.lower())
     try:
         file_size = int(body.get('size') or 0)
     except (TypeError, ValueError):
@@ -908,15 +934,16 @@ def init_r2_session_upload(session_id: str):
     except RuntimeError as exc:
         app.logger.error('R2 upload size configuration is invalid: %s', exc)
         return jsonify({'error': 'Video storage upload limits are misconfigured.'}), 503
-    content_type = str(body.get('content_type') or '').strip().lower()
+    provided_content_type = str(body.get('content_type') or '').strip().lower()
     if (
         not filename
         or len(filename) > 255
         or any(ord(char) < 32 for char in filename)
-        or Path(filename).suffix.lower() != '.mp4'
-        or content_type not in ('', 'video/mp4', 'application/octet-stream')
+        or expected_content_type is None
+        or provided_content_type not in ('', expected_content_type, 'application/octet-stream')
     ):
-        return jsonify({'error': 'Choose a valid MP4 video.'}), 400
+        return jsonify({'error': 'Choose a supported video file.'}), 400
+    content_type = expected_content_type
     if file_size <= 0:
         return jsonify({'error': 'File size must be greater than zero.'}), 400
     if file_size > maximum:
@@ -949,7 +976,8 @@ def init_r2_session_upload(session_id: str):
         if existing:
             current = existing[0]
             if (
-                current.get('status') == 'uploading'
+                current.get('status') in ('uploading', 'ready')
+                and (current.get('status') == 'uploading' or pending_live_watch)
                 and current.get('owner_id') == user_id
                 and current.get('original_filename') == filename
                 and int(current.get('file_size') or 0) == file_size
@@ -962,10 +990,11 @@ def init_r2_session_upload(session_id: str):
             return jsonify({'error': 'This session already has an upload in progress or completed.'}), 409
 
         upload_id = str(uuid.uuid4())
-        object_key = f'owners/{user_id}/uploads/{upload_id}.mp4'
+        extension = Path(filename).suffix.lower()
+        object_key = f'owners/{user_id}/uploads/{upload_id}{extension}'
         r2_upload_id = r2_storage.initiate_multipart(
             object_key,
-            'video/mp4',
+            content_type,
             {
                 'owner-id': user_id,
                 'upload-id': upload_id,
@@ -982,7 +1011,7 @@ def init_r2_session_upload(session_id: str):
                 'r2_upload_id': r2_upload_id,
                 'original_filename': filename,
                 'file_size': file_size,
-                'content_type': 'video/mp4',
+                'content_type': content_type,
                 'status': 'uploading',
             }).execute()
         except Exception:
@@ -1031,12 +1060,14 @@ def sign_r2_session_upload_part(session_id: str):
 @app.get('/api/r2/sessions/<session_id>/upload/<upload_id>/parts')
 def list_r2_session_upload_parts(session_id: str, upload_id: str):
     validate_session_id(session_id)
-    client, user_id, _, problem = r2_session_context(session_id)
+    client, user_id, session, problem = r2_session_context(session_id)
     if problem:
         return problem
     upload, problem = r2_owned_upload(client, session_id, user_id, upload_id)
     if problem:
         return problem
+    if upload.get('status') == 'ready' and r2_live_watch_confirmation_pending(session, user_id):
+        return jsonify({'parts': [], 'object_ready': True}), 200
     if upload.get('status') != 'uploading':
         return jsonify({'parts': []}), 200
     try:
@@ -1068,7 +1099,10 @@ def complete_r2_session_upload(session_id: str):
     if problem:
         return problem
     video_reference = f"{R2_VIDEO_REFERENCE_PREFIX}{upload['bucket_name']}/{upload['object_key']}"
-    if upload.get('status') == 'ready' and session.get('video_url') == video_reference:
+    pending_live_watch = r2_live_watch_confirmation_pending(session, user_id)
+    if upload.get('status') == 'ready' and (
+        session.get('video_url') == video_reference or (pending_live_watch and not session.get('video_url'))
+    ):
         return jsonify({
             'filename': upload['original_filename'],
             'url': video_reference,
@@ -1080,7 +1114,7 @@ def complete_r2_session_upload(session_id: str):
         return jsonify({'error': 'This upload is no longer active.'}), 409
     if session.get('video_url') and session.get('video_url') != video_reference:
         return jsonify({'error': 'This session already has a different video.'}), 409
-    if not session.get('video_url') and session.get('status') != 'uploading':
+    if not session.get('video_url') and session.get('status') != 'uploading' and not pending_live_watch:
         return jsonify({'error': 'This session is not ready to accept the video.'}), 409
 
     try:
@@ -1117,28 +1151,31 @@ def complete_r2_session_upload(session_id: str):
         metadata = head.get('Metadata') or {}
         if (
             int(head.get('ContentLength') or 0) != int(upload['file_size'])
-            or str(head.get('ContentType') or '').lower() != 'video/mp4'
+            or str(head.get('ContentType') or '').lower() != str(upload['content_type']).lower()
             or metadata.get('owner-id') != user_id
             or metadata.get('upload-id') != upload_id
             or metadata.get('original-filename') != quote(upload['original_filename'], safe='')
-            or r2_storage.read_object_prefix(upload['object_key'], 12)[4:8] != b'ftyp'
+            or not valid_r2_video_header(
+                upload['original_filename'],
+                r2_storage.read_object_prefix(upload['object_key'], 12),
+            )
         ):
-            return jsonify({'error': 'The completed object failed size or MP4 metadata validation.'}), 400
+            return jsonify({'error': 'The completed object failed size, video, or metadata validation.'}), 400
 
         uploaded_at = datetime.now(timezone.utc).isoformat()
-        update = {
-            'video_url': video_reference,
-            'status': 'live' if session.get('session_type') == 'solo_recording' or (session.get('coach_id') == user_id and session.get('session_type') != 'live')
-                else 'awaiting_coach_accept',
-            'uploaded_at': uploaded_at,
-        }
-        if session.get('session_type') == 'solo_recording':
-            update['video_uploaded_at'] = uploaded_at
-            if session.get('coach_id') != user_id:
-                update['student_upload_requested'] = True
-                update['player_id'] = user_id
+        if not pending_live_watch and session.get('video_url') != video_reference:
+            update = {
+                'video_url': video_reference,
+                'status': 'live' if session.get('session_type') == 'solo_recording' or (session.get('coach_id') == user_id and session.get('session_type') != 'live')
+                    else 'awaiting_coach_accept',
+                'uploaded_at': uploaded_at,
+            }
+            if session.get('session_type') == 'solo_recording':
+                update['video_uploaded_at'] = uploaded_at
+                if session.get('coach_id') != user_id:
+                    update['student_upload_requested'] = True
+                    update['player_id'] = user_id
 
-        if session.get('video_url') != video_reference:
             updated = (
                 client.table('sessions')
                 .update(update)
@@ -3095,8 +3132,11 @@ def discard_paused_solo_session(session_id: str):
 @app.get('/api/cron/expire-paused-sessions')
 def cron_expire_paused_solo_sessions():
     """Scheduled cleanup; only sessions already past their stored deadline qualify."""
-    cron_secret = os.environ.get('CRON_SECRET')
-    if cron_secret and request.headers.get('Authorization') != f'Bearer {cron_secret}':
+    cron_secret = os.environ.get('CRON_SECRET', '')
+    if not cron_secret or not hmac.compare_digest(
+        request.headers.get('Authorization', ''),
+        f'Bearer {cron_secret}',
+    ):
         return jsonify({'error': 'Authentication required'}), 401
     try:
         client = get_supabase()
@@ -4397,6 +4437,27 @@ def upload_explanation_audio(session_id: str):
     if file.filename == '':
         return jsonify({'error': 'No selected file'}), 400
 
+    client = get_supabase()
+    coach_id, problem = authenticated_connection_user(client, 'coach')
+    if problem:
+        return problem
+    try:
+        owned_session = (
+            client.table('sessions')
+            .select('id')
+            .eq('id', session_id)
+            .eq('coach_id', coach_id)
+            .limit(1)
+            .execute()
+            .data
+            or []
+        )
+    except Exception:  # noqa: BLE001
+        app.logger.exception('Could not verify explanation audio session=%s', session_id)
+        return jsonify({'error': 'Could not verify session access.'}), 503
+    if not owned_session:
+        return jsonify({'error': 'Session not found or not owned by this coach.'}), 404
+
     original_name = secure_filename(file.filename) or 'explanation.webm'
     extension = Path(original_name).suffix.lower() or '.webm'
     if extension not in AUDIO_CONTENT_TYPES:
@@ -4662,13 +4723,16 @@ def create_voice_token(session_id: str):
         }), 503
 
     body = request.get_json(silent=True) or {}
-    user_id = str(body.get('user_id') or '').strip()
+    requested_user_id = str(body.get('user_id') or '').strip()
     user_name = str(body.get('user_name') or '').strip() or None
-    if not UUID_PATTERN.fullmatch(user_id):
-        return jsonify({'error': 'user_id is required'}), 400
 
     try:
         client = get_supabase()
+        user_id = authenticated_user_id(client)
+        if not user_id:
+            return jsonify({'error': 'Authentication required'}), 401
+        if requested_user_id and requested_user_id != user_id:
+            return jsonify({'error': 'The requested user does not match the signed-in user.'}), 403
         sess_res = (
             client.table('sessions')
             .select('coach_id, player_id, session_type')
@@ -6164,4 +6228,5 @@ app.register_blueprint(replay_jobs.routes)
 
 
 if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=5000, debug=True, threaded=True)
+    debug = os.environ.get('FLASK_DEBUG', '').strip().lower() in {'1', 'true', 'yes'}
+    app.run(host='0.0.0.0', port=int(os.environ.get('PORT', '5000')), debug=debug, threaded=True)

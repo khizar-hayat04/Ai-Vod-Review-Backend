@@ -1,6 +1,6 @@
 {
-  "backend_url": "https://valiant-dividers-release.ngrok-free.dev",
-  "worker_token": "",
+  "backend_url": "https://YOUR-SERVICE.onrender.com",
+  "worker_token": "SET_ME_TO_THE_SAME_SECRET_AS_REPLAY_WORKER_TOKEN_ON_RENDER",
   "league_install": "C:\\Riot Games\\League of Legends",
   "work_directory": "E:\\VODly_Worker_Data",
   "load_timeout_seconds": 240,

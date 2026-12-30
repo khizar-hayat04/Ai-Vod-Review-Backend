@@ -1,7 +1,7 @@
 [
   {
     "AllowedOrigins": [
-      "https://valiant-dividers-release.ngrok-free.dev",
+      "https://<pages-project>.pages.dev",
       "http://localhost:4200"
     ],
     "AllowedMethods": [

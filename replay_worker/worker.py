@@ -15,6 +15,7 @@ import requests
 
 import auto_replay as recorder
 from review_camera import champion_aliases, identity
+from vp9_export import source_is_vp9
 
 
 WORKER_DIRECTORY = Path(__file__).resolve().parent
@@ -57,19 +58,32 @@ class WorkerError(RuntimeError):
 class Backend:
     def __init__(self, config):
         self.base = config["backend_url"].rstrip("/") + "/api/replays/worker/"
-        self.headers = {"Authorization": "Bearer " + config["worker_token"],
-                        "ngrok-skip-browser-warning": "true"}
+        self.headers = {"Authorization": "Bearer " + config["worker_token"]}
 
     def call(self, action, **values):
-        try:
-            with requests.post(self.base + action, json=values, headers=self.headers,
-                               timeout=(10, 45), allow_redirects=False) as response:
-                if response.ok:
-                    return response.json()
-                if response.status_code < 500:
-                    raise WorkerError(response.json().get("error", "Worker request rejected."))
-        except (requests.RequestException, ValueError):
-            pass
+        for attempt in range(3):
+            try:
+                with requests.post(self.base + action, json=values, headers=self.headers,
+                                   timeout=(10, 45), allow_redirects=False) as response:
+                    if response.ok:
+                        return response.json()
+                    if response.status_code < 500 and response.status_code not in (408, 429):
+                        try:
+                            payload = response.json()
+                            message = (
+                                payload.get("error", "Worker request rejected.")
+                                if isinstance(payload, dict)
+                                else "Worker request rejected."
+                            )
+                        except ValueError:
+                            message = "Worker request rejected."
+                        raise WorkerError(message)
+            except WorkerError:
+                raise
+            except (requests.RequestException, ValueError):
+                pass
+            if attempt < 2:
+                time.sleep(2 ** attempt)
         raise WorkerError(f"The backend could not process {action}. Try again when it is reachable.")
 
 
@@ -297,7 +311,25 @@ class Job:
             source = self.folder / self.job["filename"]
             marker = self.folder / "export.complete"
             output = self.folder / (source.stem + "_normal_speed_VP9.mp4")
-            if not marker.is_file() or not output.is_file():
+            if marker.is_file() and not output.is_file():
+                raise WorkerError("The export marker exists but the MP4 is missing. The worker will not record over it.")
+            if output.is_file():
+                if not marker.is_file():
+                    ffmpeg = recorder.capture.find_ffmpeg()
+                    with output.open("rb") as exported_file:
+                        header = exported_file.read(12)
+                    timeout = max(600, min(3600, int(output.stat().st_size / 5_000_000 * 2)))
+                    if (
+                        len(header) < 12
+                        or header[4:8] != b"ftyp"
+                        or not source_is_vp9(ffmpeg, output)
+                    ):
+                        raise WorkerError(
+                            "An existing MP4 could not be validated. It was preserved; inspect it before retrying."
+                        )
+                    recorder.capture.packet_stats(ffmpeg, output, timeout)
+                    marker.write_text("complete", encoding="utf-8")
+            else:
                 output = self.record(source)
                 marker.write_text("complete", encoding="utf-8")
             self.upload(output)
@@ -386,16 +418,20 @@ def main():
     service = Backend(config)
     print(recording_location(config_path, work_directory), flush=True)
     print("VODly recording worker is polling the backend.", flush=True)
+    idle_delay = 5
     while True:
         try:
             cleanup_staged(config)
             claimed = service.call("claim")["job"]
             if claimed:
+                idle_delay = 5
                 Job(service, claimed, config, config_path).run()
                 continue
+            idle_delay = min(60, idle_delay * 2)
         except WorkerError as error:
             print(str(error), flush=True)
-        time.sleep(5)
+            idle_delay = min(60, idle_delay * 2)
+        time.sleep(idle_delay)
 
 
 if __name__ == "__main__":
